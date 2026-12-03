@@ -91,6 +91,7 @@ end
 
 ---------------------------------------------------------------- GUI root
 local gui = Instance.new("ScreenGui")
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling -- a window's ZIndex only orders it against other windows, never above its own text
 gui.Name = "CheatPanel"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 999
@@ -105,9 +106,45 @@ root.Parent = gui
 
 local uiScale = Instance.new("UIScale")
 uiScale.Parent = root
+
+-- layout bookkeeping: every window registers itself so it can be kept on screen
+local rootW, rootH = 1920, 1080
+local windows, heightUpdaters = {}, {}
+local dock -- the Active Modules list: stays glued to the right edge until you drag it
+local zTop = 1
+local want = {} -- where each window WANTS to be (its clamped on-screen position is derived from this, so a tiny/late viewport never loses it)
+
+local function clampWindow(win)
+	local s = uiScale.Scale
+	local w, h = win.AbsoluteSize.X / s, win.AbsoluteSize.Y / s
+	local wanted = want[win] or Vector2.new(win.Position.X.Offset, win.Position.Y.Offset)
+	local x = math.clamp(wanted.X, 0, math.max(rootW - w, 0))
+	local y = math.clamp(wanted.Y, 0, math.max(rootH - math.min(h, rootH), 0))
+	if x ~= win.Position.X.Offset or y ~= win.Position.Y.Offset then
+		win.Position = UDim2.fromOffset(x, y)
+	end
+end
+
+local function bringToFront(win)
+	zTop += 1
+	win.ZIndex = zTop
+end
+
+-- the root always fills the real screen (in UIScale units), so nothing can sit below the bottom edge
 local function fitScale()
 	local vp = workspace.CurrentCamera.ViewportSize
-	uiScale.Scale = math.clamp(vp.X / 1920, 0.5, 1)
+	if vp.X < 200 or vp.Y < 200 then return end -- viewport not ready yet
+	uiScale.Scale = math.clamp(vp.X / 1920, 0.6, 1)
+	rootW, rootH = vp.X / uiScale.Scale, vp.Y / uiScale.Scale
+	root.Size = UDim2.fromOffset(rootW, rootH)
+	for _, f in heightUpdaters do f() end
+	for _, w in windows do
+		if w == dock and not w:GetAttribute("moved") then
+			w.Position = UDim2.fromOffset(math.max(rootW - w.Size.X.Offset - 10, 0), 14)
+		else
+			clampWindow(w)
+		end
+	end
 end
 fitScale()
 workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fitScale)
@@ -151,13 +188,16 @@ local function makeDraggable(handle, target)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 then
 			dragging = true
 			startMouse = UIS:GetMouseLocation()
-			startPos = target.Position
+			startPos = want[target] or Vector2.new(target.Position.X.Offset, target.Position.Y.Offset)
+			target:SetAttribute("moved", true)
+			bringToFront(target)
 		end
 	end)
 	UIS.InputChanged:Connect(function(i)
 		if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
 			local d = (UIS:GetMouseLocation() - startMouse) / uiScale.Scale
-			target.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+			want[target] = Vector2.new(startPos.X + d.X, startPos.Y + d.Y)
+			clampWindow(target) -- a window can never be dragged off the screen
 		end
 	end)
 	UIS.InputEnded:Connect(function(i)
@@ -178,7 +218,7 @@ local function label(parent, text, size, color, xAlign)
 end
 
 -- generic window: header + body. Returns frame, body, header
-local function makeWindow(title, icon, x, y, width)
+local function makeWindow(title, icon, x, y, width, flat)
 	local win = Instance.new("Frame")
 	win.Name = title
 	win.Size = UDim2.fromOffset(width or 205, 0)
@@ -187,7 +227,17 @@ local function makeWindow(title, icon, x, y, width)
 	win.ClipsDescendants = true
 	bind(win, "BackgroundColor3", "bg")
 	win.Parent = root
-	Instance.new("UICorner", win).CornerRadius = UDim.new(0, 5)
+	Instance.new("UICorner", win).CornerRadius = UDim.new(0, 6)
+	if not flat then
+		local st = Instance.new("UIStroke")
+		st.Thickness = 1
+		st.Transparency = 0.35
+		bind(st, "Color", "sub")
+		st.Parent = win
+	end
+	table.insert(windows, win)
+	want[win] = Vector2.new(x, y)
+	win:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() clampWindow(win) end)
 	local wl = Instance.new("UIListLayout")
 	wl.SortOrder = Enum.SortOrder.LayoutOrder
 	wl.Parent = win
@@ -206,15 +256,40 @@ local function makeWindow(title, icon, x, y, width)
 	tl.Size = UDim2.new(1, -70, 1, 0)
 	bind(tl, "TextColor3", "text")
 
+	-- the body scrolls: the window is never taller than the screen, the mouse wheel scrolls it
+	local scroller = Instance.new("ScrollingFrame")
+	scroller.Size = UDim2.new(1, 0, 0, 0)
+	scroller.BackgroundTransparency = 1
+	scroller.BorderSizePixel = 0
+	scroller.LayoutOrder = 2
+	scroller.ScrollBarThickness = 3
+	scroller.ScrollBarImageTransparency = 1
+	scroller.ScrollingDirection = Enum.ScrollingDirection.Y
+	scroller.CanvasSize = UDim2.new()
+	scroller.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroller.ElasticBehavior = Enum.ElasticBehavior.Never
+	bind(scroller, "ScrollBarImageColor3", "dim")
+	scroller.Parent = win
+
 	local body = Instance.new("Frame")
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.BackgroundTransparency = 1
-	body.LayoutOrder = 2
-	body.Parent = win
+	body.Parent = scroller
 	local bl = Instance.new("UIListLayout")
 	bl.SortOrder = Enum.SortOrder.LayoutOrder
 	bl.Parent = body
+
+	local function updateHeight()
+		local content = body.Visible and body.AbsoluteSize.Y / uiScale.Scale or 0
+		local maxH = math.max(rootH - 37 - 28, 100)
+		scroller.Size = UDim2.new(1, 0, 0, math.min(content, maxH))
+		scroller.ScrollBarImageTransparency = content > maxH + 1 and 0.35 or 1
+	end
+	body:GetPropertyChangedSignal("AbsoluteSize"):Connect(updateHeight)
+	body:GetPropertyChangedSignal("Visible"):Connect(updateHeight)
+	table.insert(heightUpdaters, updateHeight)
+	updateHeight()
 
 	local chev = Instance.new("TextButton")
 	chev.Size = UDim2.fromOffset(30, 37)
@@ -2191,6 +2266,7 @@ local categories = {
 local bodies = {}
 for _, cat in categories do
 	local win, body = makeWindow(cat[1], cat[2], cat[3], 14)
+	win.Visible = false -- closed until you open it from the main panel
 	columns[cat[1]] = win
 	bodies[cat[1]] = body
 end
@@ -2725,7 +2801,7 @@ refreshRow = function(c)
 	local r = rows[c.id]
 	if not r then return end
 	local isOn = on[c.id] == true
-	r.btn.BackgroundColor3 = isOn and theme.accent or theme.row
+	r.btn.BackgroundColor3 = isOn and theme.accent or (r.hover and theme.header or theme.row)
 	r.btn.TextColor3 = isOn and Color3.new(1, 1, 1) or theme.text
 	for _, d in r.dots do d.BackgroundColor3 = isOn and Color3.new(1, 1, 1) or theme.dim end
 end
@@ -2871,6 +2947,8 @@ for i, c in sorted do
 	end)
 
 	rows[c.id] = { btn = btn, dots = dots }
+	btn.MouseEnter:Connect(function() rows[c.id].hover = true refreshRow(c) end)
+	btn.MouseLeave:Connect(function() rows[c.id].hover = false refreshRow(c) end)
 	btn.Activated:Connect(function() activate(c) end)
 	dotsBtn.Activated:Connect(function()
 		settingsFrame.Visible = not settingsFrame.Visible
@@ -2907,6 +2985,7 @@ end)
 
 ---------------------------------------------------------------- Profiles window
 local profWin, profBody = makeWindow("Profiles", "≡", 1502, 14)
+profWin.Visible = false
 columns.Profiles = profWin
 
 local profiles = {
@@ -3054,7 +3133,16 @@ mainWin.Position = UDim2.fromOffset(6, 14)
 mainWin.ClipsDescendants = true
 bind(mainWin, "BackgroundColor3", "bg")
 mainWin.Parent = root
-Instance.new("UICorner", mainWin).CornerRadius = UDim.new(0, 5)
+Instance.new("UICorner", mainWin).CornerRadius = UDim.new(0, 6)
+do
+	local st = Instance.new("UIStroke")
+	st.Thickness = 1
+	st.Transparency = 0.35
+	bind(st, "Color", "sub")
+	st.Parent = mainWin
+end
+table.insert(windows, mainWin)
+want[mainWin] = Vector2.new(mainWin.Position.X.Offset, mainWin.Position.Y.Offset)
 local ml = Instance.new("UIListLayout")
 ml.SortOrder = Enum.SortOrder.LayoutOrder
 ml.Parent = mainWin
@@ -3096,7 +3184,7 @@ for i, cat in categories do
 	b.BackgroundTransparency = 1
 	b.Font = FONT
 	b.TextSize = 14
-	b.Text = "      " .. cat[1]
+	b.Text = "        " .. cat[1]
 	b.TextXAlignment = Enum.TextXAlignment.Left
 	b.Parent = mainWin
 	local ic = label(b, cat[2], 14, theme.accent)
@@ -3109,6 +3197,8 @@ for i, cat in categories do
 	b.Activated:Connect(function()
 		local w = columns[cat[1]]
 		w.Visible = not w.Visible
+		arrow.Text = w.Visible and "v" or ">"
+		if w.Visible then bringToFront(w) end
 	end)
 end
 
@@ -3142,7 +3232,11 @@ bind(pill, "BackgroundColor3", "sub")
 bind(pill, "TextColor3", "dim")
 pill.Parent = profRow
 Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 4)
-profRow.Activated:Connect(function() profWin.Visible = not profWin.Visible end)
+profRow.Activated:Connect(function()
+	profWin.Visible = not profWin.Visible
+	profArrow.Text = profWin.Visible and "v" or ">"
+	if profWin.Visible then bringToFront(profWin) end
+end)
 
 local footer = Instance.new("Frame")
 footer.Size = UDim2.new(1, 0, 0, 32)
@@ -3169,8 +3263,10 @@ bind(barsBtn, "TextColor3", "dim")
 barsBtn.Parent = footer
 
 ---------------------------------------------------------------- Active modules list (right)
-local listWin, listBody = makeWindow("Active Modules", "≡", 1710, 14, 200)
+local listWin, listBody = makeWindow("Active Modules", "≡", 1710, 14, 200, true)
 columns.Active = listWin
+dock = listWin
+fitScale() -- parks the Active Modules list on the right edge
 listWin.BackgroundTransparency = 1
 activeBody = listBody
 local alayout = listBody:FindFirstChildOfClass("UIListLayout")
