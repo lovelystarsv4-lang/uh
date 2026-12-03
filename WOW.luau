@@ -19,6 +19,7 @@ local STAFF_MIN_RANK = 200
 
 local player = Players.LocalPlayer
 local remote = ReplicatedStorage:WaitForChild("CheatTestRemote", 10)
+local combatRemote = ReplicatedStorage:WaitForChild("CombatRemote", 10) -- the game's weapon-agnostic melee hit remote (CombatServer)
 
 local on, timers, cfg = {}, {}, {}
 local DEFAULT_WALK, DEFAULT_JUMP = 16, 50
@@ -317,7 +318,7 @@ cheats = {
 			{ type = "cycle", key = "target", name = "Target", options = { "Players, NPCs", "Players", "NPCs" }, default = "Players, NPCs", sub = "Ignore none" },
 			{ key = "swingRange", name = "Swing range", min = 6, max = 40, step = 1, default = 40, suffix = " studs" },
 			{ key = "attackRange", name = "Attack range", min = 3, max = 40, step = 1, default = 19, suffix = " studs" },
-			-- "legit" = the sword's Reach attribute (14 studs)
+			-- "legit" = the CombatServer defaults (Reach 14)
 			{ type = "button", key = "sync", name = "Sync to legit ranges", onClick = function()
 				local k = cfg.KillAura
 				k.swingRange, k.attackRange = 14, 14
@@ -366,9 +367,6 @@ cheats = {
 				local r = m:FindFirstChild("HumanoidRootPart")
 				if r and (r.AssemblyLinearVelocity.Magnitude > 0.5 or not ka.idle[m]) then ka.idle[m] = now end
 			end
-
-			-- the sword the aura works with (equipped, or the first tool in the Backpack)
-			local tool = c:FindFirstChildOfClass("Tool")
 
 			-- things that stop the aura entirely
 			local blocked = false
@@ -458,17 +456,6 @@ cheats = {
 			-- swing cadence (Swing time = random value inside min..max)
 			ka.wait -= dt
 			if ka.wait > 0 or not (best or continuing) then return end
-
-			-- no sword in hand: pull one out of the Backpack first (the server only accepts hits from an equipped sword)
-			if not tool and best then
-				local bp = player:FindFirstChildOfClass("Backpack")
-				local t = bp and bp:FindFirstChildWhichIsA("Tool")
-				if t then
-					hum:EquipTool(t)
-					ka.wait = 0.4
-					return
-				end
-			end
 			ka.wait = a.swingMin + (a.swingMax - a.swingMin) * math.random()
 
 			-- Air hit chance: while airborne, some swings are skipped
@@ -480,7 +467,6 @@ cheats = {
 			-- the swing itself
 			if not a.noSwing then
 				fire("click", now)
-				if tool then tool:Activate() end -- the sword's own swing (sound / animation)
 				if a.customAnim then kaSwingAnim(c) end
 			end
 			if a.swingOnly or not best then return end
@@ -491,10 +477,9 @@ cheats = {
 				if t.d <= a.attackRange then victim = t break end
 			end
 			if not victim then return end
-			local hitRemote = tool and tool:FindFirstChild("Hit")
 			local function sendHit()
 				fire("hit", victim.r, victim.d) -- test traffic for the anticheat log
-				if hitRemote then hitRemote:FireServer(victim.m) end -- the sword's real hit request, the server checks the reach
+				if combatRemote then combatRemote:FireServer(victim.m) end -- the game's real hit request, the server checks the reach
 			end
 			if a.fastHits then
 				-- Fast Hits: ignores Attack speed and sends 3 hits in the same frame
