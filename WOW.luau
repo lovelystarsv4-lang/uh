@@ -133,6 +133,10 @@ end
 local lightningToken = 0
 local staffConn
 local origMaterials = {}
+local noclipOrig = {}
+local disabledObjects = {}
+local textureToken = 0
+local jumpOrig
 
 local function checkStaff(p)
 	if p == player then return end
@@ -161,16 +165,16 @@ end
 -- toggle(state): runs when switched; tick(dt, char, hum, root): runs every frame while on; action(): one-shot
 cheats = {
 	-- Movement
-	{ id = "Speed", key = Enum.KeyCode.One, label = "Speed (WalkSpeed 80)", reapply = true,
+	{ id = "Speed", label = "Speed (WalkSpeed 80)", reapply = true,
 		toggle = function(s)
 			local _, hum = parts()
 			if hum then hum.WalkSpeed = s and 80 or (on.Sprint and 24 or DEFAULT_WALK) end
 		end },
-	{ id = "SpeedCF", key = Enum.KeyCode.Two, label = "Speed (CFrame step)",
+	{ id = "SpeedCF", label = "Speed (CFrame step)",
 		tick = function(dt, c, hum, root)
 			if hum.MoveDirection.Magnitude > 0 then root.CFrame += hum.MoveDirection * 60 * dt end
 		end },
-	{ id = "Sprint", key = Enum.KeyCode.Three, label = "Sprint (always sprinting, 24)",
+	{ id = "Sprint", label = "Sprint (always sprinting, 24)",
 		toggle = function(s)
 			local _, hum = parts()
 			if hum and not on.Speed then hum.WalkSpeed = s and 24 or DEFAULT_WALK end
@@ -178,14 +182,30 @@ cheats = {
 		tick = function(dt, c, hum)
 			if not on.Speed then hum.WalkSpeed = 24 end
 		end },
-	{ id = "HighJump", key = Enum.KeyCode.Four, label = "High Jump (JumpPower 150)", reapply = true,
+	{ id = "HighJump", label = "High Jump (JumpPower 150)", reapply = true,
 		toggle = function(s)
 			local _, hum = parts()
-			if hum then hum.UseJumpPower = true hum.JumpPower = s and 150 or DEFAULT_JUMP end
+			if not hum then return end
+			if s then
+				jumpOrig = { use = hum.UseJumpPower, power = hum.JumpPower, height = hum.JumpHeight }
+				hum.UseJumpPower = true
+				hum.JumpPower = 150
+			elseif jumpOrig then
+				hum.UseJumpPower = jumpOrig.use
+				hum.JumpPower = jumpOrig.power
+				hum.JumpHeight = jumpOrig.height
+				jumpOrig = nil
+			else
+				hum.JumpPower = DEFAULT_JUMP
+			end
 		end },
-	{ id = "InfJump", key = Enum.KeyCode.Five, label = "Infinite Jump" },
-	{ id = "LongJump", key = Enum.KeyCode.Six, label = "Long Jump (forward boost)" },
-	{ id = "Fly", key = Enum.KeyCode.Seven, label = "Fly (velocity)",
+	{ id = "InfJump", label = "Infinite Jump" },
+	{ id = "LongJump", label = "Long Jump (forward boost)" },
+	{ id = "Fly", label = "Fly (velocity)",
+		toggle = function(s)
+			local _, _, root = parts()
+			if not s and root then root.AssemblyLinearVelocity = Vector3.zero end
+		end,
 		tick = function(dt, c, hum, root)
 			local cam = workspace.CurrentCamera.CFrame
 			local dir = Vector3.zero
@@ -197,13 +217,24 @@ cheats = {
 			if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then dir -= Vector3.yAxis end
 			root.AssemblyLinearVelocity = dir * 70 + Vector3.new(0, 1.9, 0)
 		end },
-	{ id = "Noclip", key = Enum.KeyCode.Eight, label = "Noclip",
+	{ id = "Noclip", label = "Noclip",
+		toggle = function(s)
+			if not s then
+				for p, v in noclipOrig do
+					if p.Parent then p.CanCollide = v end
+				end
+				noclipOrig = {}
+			end
+		end,
 		tick = function(dt, c)
 			for _, p in c:GetDescendants() do
-				if p:IsA("BasePart") then p.CanCollide = false end
+				if p:IsA("BasePart") then
+					if noclipOrig[p] == nil then noclipOrig[p] = p.CanCollide end
+					p.CanCollide = false
+				end
 			end
 		end },
-	{ id = "Spider", key = Enum.KeyCode.Nine, label = "Spider (wall climb)",
+	{ id = "Spider", label = "Spider (wall climb)",
 		tick = function(dt, c, hum, root)
 			local params = RaycastParams.new()
 			params.FilterDescendantsInstances = { c }
@@ -212,12 +243,12 @@ cheats = {
 				root.AssemblyLinearVelocity = Vector3.new(v.X, 40, v.Z)
 			end
 		end },
-	{ id = "Teleport", key = Enum.KeyCode.T, label = "Teleport forward 60 studs",
+	{ id = "Teleport", label = "Teleport forward 60 studs",
 		action = function()
 			local _, _, root = parts()
 			if root then root.CFrame += root.CFrame.LookVector * 60 end
 		end },
-	{ id = "Velocity", key = Enum.KeyCode.V, label = "Velocity (anti-knockback)",
+	{ id = "Velocity", label = "Velocity (anti-knockback)",
 		tick = function(dt, c, hum, root)
 			local v = root.AssemblyLinearVelocity
 			if hum.MoveDirection.Magnitude < 0.1 then
@@ -226,7 +257,7 @@ cheats = {
 		end },
 
 	-- Combat
-	{ id = "KillAura", key = Enum.KeyCode.K, label = "KillAura (30 stud reach, auto-hit)",
+	{ id = "KillAura", label = "KillAura (30 stud reach, auto-hit)",
 		tick = function(dt, c, hum, root)
 			if not every("KillAura", 0.15, dt) then return end
 			local t, d = nearestTarget(30)
@@ -235,14 +266,14 @@ cheats = {
 				fire("hit", t, d)
 			end
 		end },
-	{ id = "ProjectileAura", key = Enum.KeyCode.P, label = "ProjectileAura (auto-shoot, 120 studs)",
+	{ id = "ProjectileAura", label = "ProjectileAura (auto-shoot, 120 studs)",
 		tick = function(dt, c, hum, root)
 			if not every("ProjectileAura", 0.5, dt) then return end
 			local t = nearestTarget(120)
 			if t then fire("projectile", root.Position, t.Position, t) end
 		end },
-	{ id = "AimAssist", key = Enum.KeyCode.M, label = "AimAssist (hold right mouse)" },
-	{ id = "Nuker", key = Enum.KeyCode.N, label = "Nuker (break blocks in 25 studs)",
+	{ id = "AimAssist", label = "AimAssist (hold right mouse)" },
+	{ id = "Nuker", label = "Nuker (break blocks in 25 studs)",
 		tick = function(dt, c, hum, root)
 			if not every("Nuker", 0.1, dt) then return end
 			local n = 0
@@ -255,7 +286,17 @@ cheats = {
 				end
 			end
 		end },
-	{ id = "Disabler", key = Enum.KeyCode.X, label = "Disabler (tamper with anticheat scripts)",
+	{ id = "Disabler", label = "Disabler (tamper with anticheat scripts)",
+		toggle = function(s)
+			if not s then
+				for d, info in disabledObjects do
+					pcall(function()
+						if d:IsA("LocalScript") then d.Enabled = info.enabled else d.Parent = info.parent end
+					end)
+				end
+				disabledObjects = {}
+			end
+		end,
 		tick = function(dt)
 			if not every("Disabler", 1, dt) then return end
 			local hit = 0
@@ -265,9 +306,11 @@ cheats = {
 					for _, d in r:GetDescendants() do
 						local name = d.Name:lower()
 						if name:find("anticheat") or name:find("heartbeat") then
-							if d:IsA("LocalScript") then d.Enabled = false end
-							pcall(function() d:Destroy() end)
-							hit += 1
+							if not disabledObjects[d] then
+								disabledObjects[d] = { parent = d.Parent, enabled = d:IsA("LocalScript") and d.Enabled }
+								if d:IsA("LocalScript") then d.Enabled = false else d.Parent = nil end
+								hit += 1
+							end
 						end
 					end
 				end
@@ -276,13 +319,13 @@ cheats = {
 		end },
 
 	-- Utility
-	{ id = "AutoConsume", key = Enum.KeyCode.C, label = "AutoConsume (heal below 60%)",
+	{ id = "AutoConsume", label = "AutoConsume (heal below 60%)",
 		tick = function(dt, c, hum)
 			if every("AutoConsume", 0.5, dt) and hum.Health < hum.MaxHealth * 0.6 then
 				fire("consume", "healing_potion")
 			end
 		end },
-	{ id = "AutoBuy", key = Enum.KeyCode.B, label = "AutoBuy (constant buy requests)",
+	{ id = "AutoBuy", label = "AutoBuy (constant buy requests)",
 		tick = function(dt)
 			if every("AutoBuy", 1, dt) then
 				local items = { "wool", "stone_sword", "iron_armor" }
@@ -290,13 +333,13 @@ cheats = {
 				fire("buy", items[timers.buyIndex], 1)
 			end
 		end },
-	{ id = "SetPlayerLevel", key = Enum.KeyCode.Y, label = "SetPlayerLevel (fake level 999)",
+	{ id = "SetPlayerLevel", label = "SetPlayerLevel (fake level 999)",
 		action = function()
 			player:SetAttribute("Level", 999) -- local only, never replicates
 			fire("setLevel", 999)
 			notify("Tried to set level to 999 (check server output)")
 		end },
-	{ id = "GodMode", key = Enum.KeyCode.G, label = "Fake God Mode (huge health)", reapply = true,
+	{ id = "GodMode", label = "Fake God Mode (huge health)", reapply = true,
 		toggle = function(s)
 			local _, hum = parts()
 			if hum then
@@ -304,13 +347,13 @@ cheats = {
 				hum.Health = hum.MaxHealth
 			end
 		end },
-	{ id = "RemoteSpam", key = Enum.KeyCode.Zero, label = "Remote spam (20 calls/frame)",
+	{ id = "RemoteSpam", label = "Remote spam (20 calls/frame)",
 		tick = function(dt)
 			for _ = 1, 20 do fire("spam", os.clock()) end
 		end },
 
 	-- Visual / client-side
-	{ id = "StaffDetector", key = Enum.KeyCode.H, label = "StaffDetector (alerts when staff joins)",
+	{ id = "StaffDetector", label = "StaffDetector (alerts when staff joins)",
 		toggle = function(s)
 			if staffConn then staffConn:Disconnect() staffConn = nil end
 			if s then
@@ -319,13 +362,15 @@ cheats = {
 				notify("Staff detector ON")
 			end
 		end },
-	{ id = "StreamerMode", key = Enum.KeyCode.O, label = "StreamerMode (hide names, chat, list)",
+	{ id = "StreamerMode", label = "StreamerMode (hide names, chat, list)",
 		toggle = function(s) applyStreamer(s) end,
 		tick = function(dt)
 			if every("Streamer", 1, dt) then applyStreamer(true) end
 		end },
-	{ id = "TexturePack", key = Enum.KeyCode.U, label = "TexturePack (swap materials locally)",
+	{ id = "TexturePack", label = "TexturePack (swap materials locally)",
 		toggle = function(s)
+			textureToken += 1
+			local token = textureToken
 			task.spawn(function()
 				if s then
 					local n = 0
@@ -335,7 +380,10 @@ cheats = {
 							origMaterials[d] = d.Material
 							d.Material = Enum.Material.SmoothPlastic
 							n += 1
-							if n % 300 == 0 then task.wait() end
+							if n % 300 == 0 then
+								task.wait()
+								if token ~= textureToken then return end
+							end
 						end
 					end
 				else
@@ -346,7 +394,7 @@ cheats = {
 				end
 			end)
 		end },
-	{ id = "LightningTheme", key = Enum.KeyCode.L, label = "Lightning theme (storm + purple UI)",
+	{ id = "LightningTheme", label = "Lightning theme (storm + purple UI)",
 		toggle = function(s)
 			theme = s and themes.lightning or themes.default
 			applyTheme()
@@ -380,9 +428,9 @@ cheats = {
 		end },
 
 	-- Test helpers (not cheats): give your anticheat something to react to
-	{ id = "TestKnockback", key = Enum.KeyCode.Z, label = "[test] Server knockback me",
+	{ id = "TestKnockback", label = "[test] Server knockback me",
 		action = function() fire("testKnockback") end },
-	{ id = "TestDamage", key = Enum.KeyCode.F, label = "[test] Server damage me (30)",
+	{ id = "TestDamage", label = "[test] Server damage me (30)",
 		action = function() fire("testDamage") end },
 }
 
@@ -406,7 +454,7 @@ for i, c in cheats do
 	b.Font = Enum.Font.Gotham
 	b.TextSize = 12
 	b.TextXAlignment = Enum.TextXAlignment.Left
-	b.Text = "  [" .. c.key.Name .. "] " .. c.label
+	b.Text = "  " .. c.label
 	b.Parent = list
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
 	b.Activated:Connect(function() activate(c) end)
@@ -420,9 +468,6 @@ UIS.InputBegan:Connect(function(input, typing)
 	if input.KeyCode == Enum.KeyCode.RightShift then
 		frame.Visible = not frame.Visible
 		return
-	end
-	for _, c in cheats do
-		if input.KeyCode == c.key then activate(c) return end
 	end
 end)
 
