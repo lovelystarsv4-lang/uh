@@ -248,6 +248,31 @@ local disabledObjects = {}
 local textureToken = 0
 local jumpOrig
 
+-- KillAura state (kept here so the module definition below can reach it)
+local ka = { wait = 0, lastHit = 0, contUntil = 0, idle = {}, c0 = {}, hl = nil, emitter = nil }
+
+local function fmtNum(v)
+	return tostring(tonumber(string.format("%.3f", v)))
+end
+
+local function kaClear()
+	if ka.hl then ka.hl:Destroy() ka.hl = nil end
+	if ka.emitter then ka.emitter:Destroy() ka.emitter = nil end
+end
+
+-- Custom Animation: a quick procedural arm swing on the shoulder joint (R15 or R6)
+local function kaSwingAnim(c)
+	local joint = c:FindFirstChild("RightShoulder", true) or c:FindFirstChild("Right Shoulder", true)
+	if not joint or not joint:IsA("Motor6D") then return end
+	local orig = ka.c0[joint] or joint.C0
+	ka.c0[joint] = orig
+	local t1 = TweenService:Create(joint, TweenInfo.new(0.05), { C0 = orig * CFrame.Angles(math.rad(-80), 0, 0) })
+	t1:Play()
+	t1.Completed:Once(function()
+		TweenService:Create(joint, TweenInfo.new(0.06), { C0 = orig }):Play()
+	end)
+end
+
 local function applyTheme()
 	for _, t in themed do t[1][t[2]] = theme[t[3]] end
 	for _, c in cheats do refreshRow(c) end
@@ -286,15 +311,198 @@ cheats = {
 	{ id = "AimAssist", cat = "Combat",
 		settings = { { key = "range", name = "Range", min = 10, max = 120, step = 1, default = 60 },
 			{ key = "strength", name = "Strength", min = 0.05, max = 1, step = 0.05, default = 0.15 } } },
+	-- Swing range = when it starts swinging. Attack range = how far a hit is claimed to the server (the server measures the real distance).
 	{ id = "KillAura", cat = "Blatant", updated = true,
-		settings = { { key = "range", name = "Range", min = 6, max = 60, step = 1, default = 30 },
-			{ key = "delay", name = "Swing delay", min = 0.05, max = 0.5, step = 0.01, default = 0.15 } },
+		settings = {
+			{ type = "cycle", key = "target", name = "Target", options = { "Players, NPCs", "Players", "NPCs" }, default = "Players, NPCs", sub = "Ignore none" },
+			{ key = "swingRange", name = "Swing range", min = 6, max = 40, step = 1, default = 40, suffix = " studs" },
+			{ key = "attackRange", name = "Attack range", min = 3, max = 40, step = 1, default = 19, suffix = " studs" },
+			-- "legit" = the sword's Reach attribute (14 studs)
+			{ type = "button", key = "sync", name = "Sync to legit ranges", onClick = function()
+				local k = cfg.KillAura
+				k.swingRange, k.attackRange = 14, 14
+				k.airMin, k.airMax = 100, 100
+			end },
+			{ key = "maxAngle", name = "Max angle", min = 1, max = 360, step = 1, default = 360 },
+			{ type = "range", key = "airMin", key2 = "airMax", name = "Air hit chance", min = 0, max = 100, step = 1, default = 100, default2 = 100 },
+			{ type = "range", key = "swingMin", key2 = "swingMax", name = "Swing time", min = 0.05, max = 0.5, step = 0.01, default = 0.11, default2 = 0.11 },
+			{ key = "attackSpeed", name = "Attack speed", min = 0, max = 1, step = 0.01, default = 0, suffix = " seconds" },
+			{ type = "dropdown", key = "targetMode", name = "Target Mode", options = { "Damage", "Health", "Distance", "Angle" }, default = "Damage" },
+			{ type = "toggle", key = "fastHits", name = "Fast Hits", default = false },
+			{ type = "range", key = "contMin", key2 = "contMax", name = "Continue swing", min = 0, max = 2, step = 0.05, default = 0, default2 = 0 },
+			{ type = "toggle", key = "reqMouse", name = "Require mouse down", default = false },
+			{ type = "toggle", key = "afk", name = "AFK check", default = false },
+			{ type = "toggle", key = "attackable", name = "Attackable check", default = false },
+			{ type = "toggle", key = "noSwing", name = "No Swing", default = false },
+			{ type = "toggle", key = "guiCheck", name = "GUI check", default = false },
+			{ type = "toggle", key = "showTarget", name = "Show target", default = false },
+			{ type = "toggle", key = "particles", name = "Target particles", default = false },
+			{ type = "toggle", key = "faceTarget", name = "Face target", default = false },
+			{ type = "toggle", key = "customAnim", name = "Custom Animation", default = false },
+			{ type = "toggle", key = "limitItems", name = "Limit to items", default = false },
+			{ type = "toggle", key = "swingOnly", name = "Swing only", default = false },
+		},
+		toggle = function(s)
+			ka.wait, ka.contUntil = 0, 0
+			if not s then kaClear() end
+		end,
 		tick = function(dt, c, hum, rt)
-			if not every("KillAura", cfg.KillAura.delay, dt) then return end
-			local t, d = nearestTarget(cfg.KillAura.range)
-			if t then
-				rt.CFrame = CFrame.lookAt(rt.Position, Vector3.new(t.Position.X, rt.Position.Y, t.Position.Z))
-				fire("hit", t, d)
+			local a = cfg.KillAura
+			local now = os.clock()
+
+			-- candidate models (players and/or dummies)
+			local list = {}
+			if a.target ~= "NPCs" then
+				for _, p in Players:GetPlayers() do
+					if p ~= player and p.Character then table.insert(list, p.Character) end
+				end
+			end
+			if a.target ~= "Players" then
+				for _, m in CollectionService:GetTagged("TestDummy") do table.insert(list, m) end
+			end
+
+			-- remember when each target last moved (for AFK check)
+			for _, m in list do
+				local r = m:FindFirstChild("HumanoidRootPart")
+				if r and (r.AssemblyLinearVelocity.Magnitude > 0.5 or not ka.idle[m]) then ka.idle[m] = now end
+			end
+
+			-- the sword the aura works with (equipped, or the first tool in the Backpack)
+			local tool = c:FindFirstChildOfClass("Tool")
+
+			-- things that stop the aura entirely
+			local blocked = false
+			if a.reqMouse and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then blocked = true end
+			if a.limitItems and not c:FindFirstChildOfClass("Tool") then blocked = true end
+			if a.guiCheck and (UIS:GetFocusedTextBox() or game:GetService("GuiService").MenuIsOpen) then blocked = true end
+
+			-- pick targets inside swing range / angle, sorted by Target Mode
+			local look = rt.CFrame.LookVector
+			local inRange = {}
+			if not blocked then
+				for _, m in list do
+					local r = m:FindFirstChild("HumanoidRootPart")
+					local h = m:FindFirstChildOfClass("Humanoid")
+					if r and (not h or h.Health > 0) then
+						local dir = r.Position - rt.Position
+						local d = dir.Magnitude
+						local ok = d <= a.swingRange and d > 0.01
+						local angle = 0
+						if ok then
+							angle = math.deg(math.acos(math.clamp(look:Dot(dir.Unit), -1, 1)))
+							-- Max angle is the full field: 360 = all around you, 180 = half circle in front
+							if angle > a.maxAngle / 2 then ok = false end
+						end
+						if ok and a.attackable and (m:FindFirstChildOfClass("ForceField") or m:GetAttribute("Protected")) then ok = false end
+						if ok and a.afk and now - (ka.idle[m] or now) > 5 then ok = false end
+						if ok then
+							local score = d
+							if a.targetMode == "Damage" then
+								-- most damaged first (lowest health fraction), distance breaks ties
+								score = (h and h.Health / math.max(h.MaxHealth, 1) or 1) * 1000 + d
+							elseif a.targetMode == "Health" then
+								score = h and h.Health or 100
+							elseif a.targetMode == "Angle" then
+								score = angle
+							end
+							table.insert(inRange, { m = m, r = r, d = d, score = score })
+						end
+					end
+				end
+				table.sort(inRange, function(x, y) return x.score < y.score end)
+			end
+			local best = inRange[1]
+
+			-- Continue swing: keep swinging (no hits) for a random time after the target leaves range
+			if best then
+				ka.contUntil = now + a.contMin + (a.contMax - a.contMin) * math.random()
+			end
+			local continuing = not best and not blocked and now < ka.contUntil
+
+			-- visuals
+			if a.showTarget and best then
+				if not ka.hl then
+					local hl = Instance.new("Highlight")
+					hl.FillTransparency = 0.6
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					ka.hl = hl
+				end
+				ka.hl.FillColor = theme.accent
+				ka.hl.OutlineColor = theme.accent
+				ka.hl.Parent = best.m
+			elseif ka.hl then
+				ka.hl.Parent = nil
+			end
+			if a.particles and best then
+				if not ka.emitter then
+					local pe = Instance.new("ParticleEmitter")
+					pe.Rate = 25
+					pe.Lifetime = NumberRange.new(0.5, 0.9)
+					pe.Speed = NumberRange.new(3, 6)
+					pe.SpreadAngle = Vector2.new(180, 180)
+					pe.LightEmission = 1
+					pe.Size = NumberSequence.new(0.5, 0)
+					pe.Color = ColorSequence.new(theme.accent)
+					ka.emitter = pe
+				end
+				ka.emitter.Parent = best.r
+			elseif ka.emitter then
+				ka.emitter.Parent = nil
+			end
+
+			-- Face target: the character actually turns toward the target
+			if a.faceTarget and best then
+				rt.CFrame = CFrame.lookAt(rt.Position, Vector3.new(best.r.Position.X, rt.Position.Y, best.r.Position.Z))
+			end
+
+			-- swing cadence (Swing time = random value inside min..max)
+			ka.wait -= dt
+			if ka.wait > 0 or not (best or continuing) then return end
+
+			-- no sword in hand: pull one out of the Backpack first (the server only accepts hits from an equipped sword)
+			if not tool and best then
+				local bp = player:FindFirstChildOfClass("Backpack")
+				local t = bp and bp:FindFirstChildWhichIsA("Tool")
+				if t then
+					hum:EquipTool(t)
+					ka.wait = 0.4
+					return
+				end
+			end
+			ka.wait = a.swingMin + (a.swingMax - a.swingMin) * math.random()
+
+			-- Air hit chance: while airborne, some swings are skipped
+			if hum.FloorMaterial == Enum.Material.Air then
+				local chance = a.airMin + (a.airMax - a.airMin) * math.random()
+				if math.random() * 100 > chance then return end
+			end
+
+			-- the swing itself
+			if not a.noSwing then
+				fire("click", now)
+				if tool then tool:Activate() end -- the sword's own swing (sound / animation)
+				if a.customAnim then kaSwingAnim(c) end
+			end
+			if a.swingOnly or not best then return end
+
+			-- the hit: first target in Attack range (the server still measures the real distance)
+			local victim
+			for _, t in inRange do
+				if t.d <= a.attackRange then victim = t break end
+			end
+			if not victim then return end
+			local hitRemote = tool and tool:FindFirstChild("Hit")
+			local function sendHit()
+				fire("hit", victim.r, victim.d) -- test traffic for the anticheat log
+				if hitRemote then hitRemote:FireServer(victim.m) end -- the sword's real hit request, the server checks the reach
+			end
+			if a.fastHits then
+				-- Fast Hits: ignores Attack speed and sends 3 hits in the same frame
+				for _ = 1, 3 do sendHit() end
+				ka.lastHit = now
+			elseif now - ka.lastHit >= a.attackSpeed then
+				sendHit()
+				ka.lastHit = now
 			end
 		end },
 	{ id = "ProjectileAura", cat = "Combat",
@@ -903,10 +1111,10 @@ local extras = {
 			{ key = "breakRange", name = "Break Range", min = 6, max = 30, step = 1, default = 18, suffix = " studs" },
 			{ type = "toggle", key = "place", name = "Placement Reach", default = true },
 			{ key = "placeRange", name = "Place Range", min = 12, max = 60, step = 1, default = 24, suffix = " studs" },
-			-- "legit" = the limits the test server enforces (REACH 10, BREAK_REACH 12, place 12)
+			-- "legit" = the limits the test server enforces (sword reach 14, BREAK_REACH 12, place 12)
 			{ type = "button", key = "sync", name = "Sync to legit range", onClick = function()
 				local r = cfg.Reach
-				r.attack, r.breakRange, r.placeRange = 10, 12, 12
+				r.attack, r.breakRange, r.placeRange = 14, 12, 12
 				r.airMin, r.airMax = 100, 100
 			end },
 		},
@@ -2247,7 +2455,7 @@ local function makeRange(parent, c, s, order)
 		band.Size = UDim2.fromScale(frac(hi) - frac(lo), 1)
 		k1.Position = UDim2.new(frac(lo), 0, 0.5, 0)
 		k2.Position = UDim2.new(frac(hi), 0, 0.5, 0)
-		val.Text = tostring(lo) .. " ↔ " .. tostring(hi)
+		val.Text = fmtNum(lo) .. " ↔ " .. fmtNum(hi)
 	end
 	render()
 	S.renders = S.renders or {}
@@ -2255,7 +2463,7 @@ local function makeRange(parent, c, s, order)
 	local function valueFromX(x)
 		local rel = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
 		local v = s.min + (s.max - s.min) * rel
-		return math.clamp(math.floor(v / s.step + 0.5) * s.step, s.min, s.max)
+		return tonumber(string.format("%.3f", math.clamp(math.floor(v / s.step + 0.5) * s.step, s.min, s.max)))
 	end
 	local which
 	local function drag(x)
