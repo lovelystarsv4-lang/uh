@@ -397,6 +397,7 @@ cheats = {
 			{ type = "button", key = "sync", name = "Sync to legit ranges", onClick = function()
 				local k = cfg.KillAura
 				k.swingRange, k.attackRange = 14, 14
+				k.swingMin, k.swingMax = 0.3, 0.3 -- one swing every 0.30s, like the PvP footage
 				k.airMin, k.airMax = 100, 100
 			end },
 			{ key = "maxAngle", name = "Max angle", min = 1, max = 360, step = 1, default = 360 },
