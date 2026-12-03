@@ -265,7 +265,7 @@ cheats = {
 	{ id = "AimAssist", cat = "Combat",
 		settings = { { key = "range", name = "Range", min = 10, max = 120, step = 1, default = 60 },
 			{ key = "strength", name = "Strength", min = 0.05, max = 1, step = 0.05, default = 0.15 } } },
-	{ id = "KillAura", cat = "Combat",
+	{ id = "KillAura", cat = "Blatant", updated = true,
 		settings = { { key = "range", name = "Range", min = 6, max = 60, step = 1, default = 30 },
 			{ key = "delay", name = "Swing delay", min = 0.05, max = 0.5, step = 0.01, default = 0.15 } },
 		tick = function(dt, c, hum, rt)
@@ -346,7 +346,7 @@ cheats = {
 				hum.JumpPower = DEFAULT_JUMP
 			end
 		end },
-	{ id = "InfJump", cat = "Blatant" },
+	{ id = "InfiniteJump", cat = "Blatant" },
 	{ id = "LongJump", cat = "Blatant",
 		settings = { { key = "boost", name = "Boost", min = 30, max = 200, step = 5, default = 90 } } },
 	{ id = "Noclip", cat = "Blatant",
@@ -557,6 +557,641 @@ for _, c in cheats do
 	for _, s in c.settings or {} do cfg[c.id][s.key] = s.default end
 end
 
+---------------------------------------------------------------- Extra modules (matched to the reference screenshot)
+local mouse = player:GetMouse()
+local S = { esp = {}, orig = {}, hbOrig = {}, lastPos = {}, flagged = {}, yaw = 0, pitch = 0 }
+
+local function nearestTagged(tag, maxDist)
+	local _, _, rt = parts()
+	if not rt then return end
+	local best, bestD
+	for _, p in CollectionService:GetTagged(tag) do
+		if p:IsA("BasePart") then
+			local d = (p.Position - rt.Position).Magnitude
+			if d <= maxDist and (not bestD or d < bestD) then best, bestD = p, d end
+		end
+	end
+	return best, bestD
+end
+
+local function otherCharacters()
+	local list = {}
+	for _, m in CollectionService:GetTagged("TestDummy") do table.insert(list, m) end
+	for _, p in Players:GetPlayers() do
+		if p ~= player and p.Character then table.insert(list, p.Character) end
+	end
+	return list
+end
+
+local function taggedList(tag)
+	local list = {}
+	for _, p in CollectionService:GetTagged(tag) do table.insert(list, p) end
+	return list
+end
+
+local function kitOf(model)
+	local p = Players:GetPlayerFromCharacter(model)
+	return p and tostring(p:GetAttribute("Kit") or "no kit") or "Dummy"
+end
+
+-- local-only highlights / labels (nothing here replicates)
+local function espClear(id)
+	local reg = S.esp[id]
+	if reg then
+		for _, objs in reg do
+			for _, o in objs do o:Destroy() end
+		end
+		S.esp[id] = nil
+	end
+end
+
+local function espSync(id, targets, opts)
+	local reg = S.esp[id]
+	if not reg then
+		reg = {}
+		S.esp[id] = reg
+	end
+	local alive = {}
+	for _, t in targets do
+		alive[t] = true
+		if not reg[t] then
+			local objs = {}
+			if opts.highlight ~= false then
+				local h = Instance.new("Highlight")
+				h.FillColor = opts.color
+				h.OutlineColor = opts.color
+				h.FillTransparency = opts.fill or 0.65
+				h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				h.Parent = t
+				table.insert(objs, h)
+			end
+			if opts.text then
+				local adornee = t
+				if t:IsA("Model") then adornee = t.PrimaryPart or t:FindFirstChildWhichIsA("BasePart") end
+				if adornee then
+					local bb = Instance.new("BillboardGui")
+					bb.Size = UDim2.fromOffset(140, 18)
+					bb.StudsOffset = Vector3.new(0, 3, 0)
+					bb.AlwaysOnTop = true
+					bb.Adornee = adornee
+					local l = Instance.new("TextLabel")
+					l.Size = UDim2.fromScale(1, 1)
+					l.BackgroundTransparency = 1
+					l.Font = FONT
+					l.TextSize = 13
+					l.TextColor3 = opts.color
+					l.TextStrokeTransparency = 0.5
+					l.Text = type(opts.text) == "function" and opts.text(t) or opts.text
+					l.Parent = bb
+					bb.Parent = adornee
+					table.insert(objs, bb)
+				end
+			end
+			reg[t] = objs
+		end
+	end
+	for t, objs in reg do
+		if not alive[t] or not t.Parent then
+			for _, o in objs do o:Destroy() end
+			reg[t] = nil
+		end
+	end
+end
+
+local function espCheat(id, cat, getTargets, opts)
+	return { id = id, cat = cat,
+		toggle = function(s) if not s then espClear(id) end end,
+		tick = function(dt)
+			if every(id, 0.5, dt) then espSync(id, getTargets(), opts) end
+		end }
+end
+
+local function applyHitboxes()
+	local sz = cfg.HitBoxes.size
+	for _, m in otherCharacters() do
+		local r = m:FindFirstChild("HumanoidRootPart")
+		if r then
+			if not S.hbOrig[r] then S.hbOrig[r] = { size = r.Size, t = r.Transparency } end
+			r.Size = Vector3.new(sz, sz, sz)
+			r.Transparency = 0.7
+		end
+	end
+end
+
+local ringOffsets = {
+	Vector3.new(4, 0, 0), Vector3.new(-4, 0, 0), Vector3.new(0, 0, 4), Vector3.new(0, 0, -4), Vector3.new(0, 4, 0),
+}
+
+-- remembers the last grounded spot (AntiFall / AutoPearl teleport back to it)
+RunService.Stepped:Connect(function()
+	local c, hum, rt = parts()
+	if c and hum.FloorMaterial ~= Enum.Material.Air and rt.Position.Y > -5 then
+		S.safe = rt.CFrame + Vector3.new(0, 3, 0)
+	end
+end)
+
+-- Freecam camera loop
+RunService:BindToRenderStep("CheatFreecam", Enum.RenderPriority.Camera.Value + 2, function(dt)
+	if not on.Freecam then return end
+	local cam = workspace.CurrentCamera
+	if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		UIS.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+		local d = UIS:GetMouseDelta()
+		S.yaw -= d.X * 0.003
+		S.pitch = math.clamp(S.pitch - d.Y * 0.003, -1.5, 1.5)
+	else
+		UIS.MouseBehavior = Enum.MouseBehavior.Default
+	end
+	local rot = CFrame.Angles(0, S.yaw, 0) * CFrame.Angles(S.pitch, 0, 0)
+	local move = Vector3.zero
+	if UIS:IsKeyDown(Enum.KeyCode.W) then move += rot.LookVector end
+	if UIS:IsKeyDown(Enum.KeyCode.S) then move -= rot.LookVector end
+	if UIS:IsKeyDown(Enum.KeyCode.A) then move -= rot.RightVector end
+	if UIS:IsKeyDown(Enum.KeyCode.D) then move += rot.RightVector end
+	if UIS:IsKeyDown(Enum.KeyCode.E) then move += Vector3.yAxis end
+	if UIS:IsKeyDown(Enum.KeyCode.Q) then move -= Vector3.yAxis end
+	cam.CFrame = CFrame.new(cam.CFrame.Position + move * cfg.Freecam.speed * dt) * rot
+end)
+
+local extras = {
+	---------------- Combat
+	{ id = "AutoClicker", cat = "Combat",
+		settings = { { key = "cps", name = "Clicks per second", min = 1, max = 40, step = 1, default = 18 } },
+		tick = function(dt)
+			if every("AutoClicker", 1 / cfg.AutoClicker.cps, dt) then fire("click", os.clock()) end
+		end },
+	{ id = "HitregAdjuster", cat = "Combat", updated = true,
+		settings = { { key = "offset", name = "Distance spoof", min = 0, max = 12, step = 0.5, default = 4 } },
+		tick = function(dt)
+			if not every("HitregAdjuster", 0.3, dt) then return end
+			local t, d = nearestTarget(40)
+			if t then fire("hit", t, math.max(d - cfg.HitregAdjuster.offset, 0)) end
+		end },
+	{ id = "Reach", cat = "Combat",
+		settings = { { key = "range", name = "Range", min = 6, max = 30, step = 0.5, default = 18 } },
+		tick = function(dt)
+			if not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return end
+			if not every("Reach", 0.25, dt) then return end
+			local t, d = nearestTarget(cfg.Reach.range)
+			if t then fire("hit", t, d) end
+		end },
+	{ id = "SilentAim", cat = "Combat",
+		settings = { { key = "range", name = "Range", min = 20, max = 250, step = 1, default = 100 } },
+		tick = function(dt, c, hum, rt)
+			if not every("SilentAim", 0.5, dt) then return end
+			local t = nearestTarget(cfg.SilentAim.range)
+			if t then fire("silentaim", rt.Position, t.Position, t) end
+		end },
+	{ id = "SilentAura", cat = "Combat",
+		settings = { { key = "range", name = "Range", min = 6, max = 40, step = 1, default = 18 } },
+		tick = function(dt)
+			if not every("SilentAura", 0.2, dt) then return end
+			local t, d = nearestTarget(cfg.SilentAura.range)
+			if t then fire("hit", t, d) end -- unlike KillAura it never turns your character
+		end },
+	{ id = "TriggerBot", cat = "Combat",
+		tick = function(dt, c, hum, rt)
+			if not every("TriggerBot", 0.12, dt) then return end
+			local part = mouse.Target
+			local m = part and part:FindFirstAncestorOfClass("Model")
+			if m and (CollectionService:HasTag(m, "TestDummy") or Players:GetPlayerFromCharacter(m)) then
+				local r = m:FindFirstChild("HumanoidRootPart")
+				if r then fire("hit", r, (r.Position - rt.Position).Magnitude) end
+			end
+		end },
+
+	---------------- Blatant
+	{ id = "AntiFall", cat = "Blatant",
+		tick = function(dt, c, hum, rt)
+			if rt.Position.Y < -15 and S.safe then
+				rt.AssemblyLinearVelocity = Vector3.zero
+				rt.CFrame = S.safe
+				fire("antifall", rt.Position)
+			end
+		end },
+	{ id = "AntiVoidFlag", cat = "Blatant",
+		tick = function(dt, c, hum, rt)
+			if rt.Position.Y < -15 then
+				rt.AssemblyLinearVelocity = Vector3.new(0, 120, 0)
+				fire("antivoid", rt.Position.Y)
+			end
+		end },
+	{ id = "CannonSpeed", cat = "Blatant",
+		settings = { { key = "speed", name = "Air speed", min = 20, max = 150, step = 1, default = 70 } },
+		tick = function(dt, c, hum, rt)
+			if hum.FloorMaterial == Enum.Material.Air and hum.MoveDirection.Magnitude > 0 then
+				local v = rt.AssemblyLinearVelocity
+				local h = hum.MoveDirection * cfg.CannonSpeed.speed
+				rt.AssemblyLinearVelocity = Vector3.new(h.X, v.Y, h.Z)
+				if every("CannonSpeed", 1, dt) then fire("airspeed", cfg.CannonSpeed.speed) end
+			end
+		end },
+	{ id = "FastBreak", cat = "Blatant",
+		settings = { { key = "delay", name = "Break delay", min = 0.01, max = 0.5, step = 0.01, default = 0.05 } },
+		tick = function(dt, c, hum, rt)
+			if not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return end
+			if not every("FastBreak", cfg.FastBreak.delay, dt) then return end
+			local b = mouse.Target
+			if b and (CollectionService:HasTag(b, "TestBlock") or CollectionService:HasTag(b, "TestBed")) then
+				fire("break", b, (b.Position - rt.Position).Magnitude)
+			end
+		end },
+	{ id = "HitBoxes", cat = "Blatant", live = true,
+		settings = { { key = "size", name = "Hitbox size", min = 2, max = 20, step = 1, default = 8 } },
+		toggle = function(s)
+			if s then
+				applyHitboxes()
+				fire("hitbox", cfg.HitBoxes.size)
+			else
+				for part, o in S.hbOrig do
+					if part.Parent then
+						part.Size = o.size
+						part.Transparency = o.t
+					end
+				end
+				S.hbOrig = {}
+			end
+		end,
+		tick = function(dt)
+			if every("HitBoxes", 1, dt) then applyHitboxes() end
+		end },
+	{ id = "InfiniteFly", cat = "Blatant",
+		settings = { { key = "speed", name = "Speed", min = 10, max = 200, step = 1, default = 50 } },
+		toggle = function(s)
+			local _, _, rt = parts()
+			if not s and rt then rt.AssemblyLinearVelocity = Vector3.zero end
+		end,
+		tick = function(dt, c, hum, rt)
+			local vy = 1.9
+			if UIS:IsKeyDown(Enum.KeyCode.Space) then vy = 50 elseif UIS:IsKeyDown(Enum.KeyCode.LeftShift) then vy = -50 end
+			rt.AssemblyLinearVelocity = hum.MoveDirection * cfg.InfiniteFly.speed + Vector3.new(0, vy, 0)
+		end },
+	{ id = "KeepSprint", cat = "Blatant",
+		settings = { { key = "speed", name = "Sprint speed", min = 16, max = 60, step = 1, default = 24 } },
+		toggle = function(s)
+			local _, hum = parts()
+			if hum and not s and not on.Speed and not on.Sprint then hum.WalkSpeed = DEFAULT_WALK end
+		end,
+		tick = function(dt, c, hum)
+			if not on.Speed and not on.Sprint and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+				hum.WalkSpeed = cfg.KeepSprint.speed
+			end
+		end },
+	{ id = "NoFall", cat = "Blatant",
+		tick = function(dt, c, hum, rt)
+			local v = rt.AssemblyLinearVelocity
+			if v.Y < -60 then
+				local params = RaycastParams.new()
+				params.FilterDescendantsInstances = { c }
+				if workspace:Raycast(rt.Position, Vector3.new(0, -14, 0), params) then
+					rt.AssemblyLinearVelocity = Vector3.new(v.X, -8, v.Z)
+					fire("nofall", v.Y)
+				end
+			end
+		end },
+	{ id = "NoSlow", cat = "Blatant",
+		tick = function(dt, c, hum)
+			if hum.WalkSpeed < DEFAULT_WALK then
+				local was = hum.WalkSpeed
+				hum.WalkSpeed = DEFAULT_WALK
+				fire("noslow", was)
+			end
+		end },
+
+	---------------- Render
+	espCheat("BedESP", "Render", function() return taggedList("TestBed") end,
+		{ color = Color3.fromRGB(255, 90, 90), text = "Bed" }),
+	espCheat("BedPlates", "Render", function() return taggedList("TestBed") end,
+		{ color = Color3.fromRGB(255, 200, 80), highlight = false, text = "[ BED PLATE ]" }),
+	espCheat("Chams", "Render", otherCharacters, { color = Color3.fromRGB(230, 86, 150), fill = 0.15 }),
+	espCheat("CropESP", "Render", function() return taggedList("TestCrop") end,
+		{ color = Color3.fromRGB(110, 220, 110), text = "Crop" }),
+	espCheat("ESP", "Render", otherCharacters, { color = Color3.fromRGB(255, 255, 255), text = function(t) return t.Name end }),
+	{ id = "FPSBooster", cat = "Render",
+		toggle = function(s)
+			if s then
+				S.orig.shadows = Lighting.GlobalShadows
+				Lighting.GlobalShadows = false
+				S.orig.fx, S.orig.particles = {}, {}
+				for _, e in Lighting:GetChildren() do
+					if e:IsA("PostEffect") and e.Name:sub(1, 5) ~= "Cheat" then
+						S.orig.fx[e] = e.Enabled
+						e.Enabled = false
+					end
+				end
+				for _, d in workspace:GetDescendants() do
+					if d:IsA("ParticleEmitter") or d:IsA("Trail") then
+						S.orig.particles[d] = d.Enabled
+						d.Enabled = false
+					end
+				end
+			elseif S.orig.fx then
+				Lighting.GlobalShadows = S.orig.shadows
+				for e, en in S.orig.fx do if e.Parent then e.Enabled = en end end
+				for d, en in S.orig.particles do if d.Parent then d.Enabled = en end end
+				S.orig.fx, S.orig.particles = nil, nil
+			end
+		end },
+	espCheat("ItemESP", "Render", function() return taggedList("TestItem") end,
+		{ color = Color3.fromRGB(255, 230, 90), text = function(t) return t.Name end }),
+	{ id = "KitDisplay", cat = "Render",
+		toggle = function(s)
+			if S.kitGui then S.kitGui:Destroy() S.kitGui = nil end
+			if s then
+				local l = label(root, "", 14, theme.accent)
+				l.Name = "KitDisplay"
+				l.Size = UDim2.fromOffset(220, 90)
+				l.Position = UDim2.fromOffset(10, 900)
+				l.TextYAlignment = Enum.TextYAlignment.Top
+				S.kitGui = l
+			end
+		end,
+		tick = function(dt)
+			if S.kitGui and every("KitDisplay", 1, dt) then
+				local lines = {}
+				for _, p in Players:GetPlayers() do
+					table.insert(lines, p.Name .. ": " .. tostring(p:GetAttribute("Kit") or "none"))
+				end
+				S.kitGui.Text = table.concat(lines, "\n")
+			end
+		end },
+	espCheat("KitESP", "Render", otherCharacters, { color = Color3.fromRGB(120, 200, 255), text = kitOf }),
+	{ id = "Shaders", cat = "Render", live = true,
+		settings = { { key = "saturation", name = "Saturation", min = -1, max = 1, step = 0.05, default = 0.3 },
+			{ key = "bloom", name = "Bloom", min = 0, max = 2, step = 0.05, default = 0.6 } },
+		toggle = function(s)
+			local cc = Lighting:FindFirstChild("CheatShadersCC")
+			local bl = Lighting:FindFirstChild("CheatShadersBloom")
+			if not s then
+				if cc then cc:Destroy() end
+				if bl then bl:Destroy() end
+				return
+			end
+			if not cc then
+				cc = Instance.new("ColorCorrectionEffect")
+				cc.Name = "CheatShadersCC"
+				cc.Parent = Lighting
+			end
+			if not bl then
+				bl = Instance.new("BloomEffect")
+				bl.Name = "CheatShadersBloom"
+				bl.Parent = Lighting
+			end
+			cc.Saturation = cfg.Shaders.saturation
+			cc.Contrast = 0.1
+			bl.Intensity = cfg.Shaders.bloom
+			bl.Size = 24
+			bl.Threshold = 1.2
+		end },
+	{ id = "SkinChanger", cat = "Render", reapply = true,
+		toggle = function(s)
+			local ch = player.Character
+			local bc = ch and ch:FindFirstChildOfClass("BodyColors")
+			if not bc then return end
+			if s then
+				if not S.orig.skin then
+					S.orig.skin = { bc.HeadColor3, bc.TorsoColor3, bc.LeftArmColor3, bc.RightArmColor3, bc.LeftLegColor3, bc.RightLegColor3 }
+				end
+				local col = Color3.fromRGB(230, 86, 150)
+				bc.HeadColor3, bc.TorsoColor3, bc.LeftArmColor3 = col, col, col
+				bc.RightArmColor3, bc.LeftLegColor3, bc.RightLegColor3 = col, col, col
+			elseif S.orig.skin then
+				local o = S.orig.skin
+				bc.HeadColor3, bc.TorsoColor3, bc.LeftArmColor3 = o[1], o[2], o[3]
+				bc.RightArmColor3, bc.LeftLegColor3, bc.RightLegColor3 = o[4], o[5], o[6]
+				S.orig.skin = nil
+			end
+		end },
+	espCheat("StorageESP", "Render", function() return taggedList("TestChest") end,
+		{ color = Color3.fromRGB(255, 160, 60), text = "Chest" }),
+
+	---------------- Utility
+	{ id = "AntiSuffocate", cat = "Utility",
+		tick = function(dt, c, hum, rt)
+			if not every("AntiSuffocate", 0.25, dt) then return end
+			local params = OverlapParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = { c }
+			for _, p in workspace:GetPartBoundsInBox(rt.CFrame, Vector3.new(1, 2, 1), params) do
+				if p.CanCollide then
+					rt.CFrame += Vector3.new(0, 5, 0)
+					fire("antisuffocate", p.Name)
+					break
+				end
+			end
+		end },
+	{ id = "AutoMatchDodge", cat = "Utility",
+		toggle = function(s)
+			if S.dodgeConn then S.dodgeConn:Disconnect() S.dodgeConn = nil end
+			if s then
+				S.dodgeConn = Players.PlayerAdded:Connect(function(p)
+					notify("AutoMatchDodge: dodging " .. p.Name)
+					fire("dodge", p.UserId)
+				end)
+			end
+		end },
+	{ id = "AutoPearl", cat = "Utility",
+		tick = function(dt, c, hum, rt)
+			if rt.Position.Y < -10 and S.safe and os.clock() > (S.pearlCd or 0) then
+				S.pearlCd = os.clock() + 3
+				rt.AssemblyLinearVelocity = Vector3.zero
+				rt.CFrame = S.safe
+				fire("pearl", rt.Position)
+			end
+		end },
+	{ id = "AutoQueue", cat = "Utility",
+		tick = function(dt)
+			if every("AutoQueue", 5, dt) then fire("queue", os.clock()) end
+		end },
+	{ id = "AutoShoot", cat = "Utility",
+		settings = { { key = "range", name = "Range", min = 20, max = 250, step = 1, default = 100 } },
+		tick = function(dt, c, hum, rt)
+			if not every("AutoShoot", 0.8, dt) then return end
+			local t = nearestTarget(cfg.AutoShoot.range)
+			if t then fire("autoshoot", rt.Position, t.Position, t) end
+		end },
+	{ id = "AutoVoidDrop", cat = "Utility",
+		tick = function(dt, c, hum, rt)
+			if rt.Position.Y < -10 and every("AutoVoidDrop", 0.5, dt) then fire("voiddrop", rt.Position) end
+		end },
+	{ id = "CheatDetector", cat = "Utility",
+		settings = { { key = "maxSpeed", name = "Max studs/sec", min = 20, max = 120, step = 1, default = 45 } },
+		tick = function(dt)
+			if not every("CheatDetector", 0.5, dt) then return end
+			for _, p in Players:GetPlayers() do
+				local r = p ~= player and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+				if r then
+					local now = os.clock()
+					local last = S.lastPos[p]
+					if last then
+						local flat = Vector3.new(r.Position.X - last.pos.X, 0, r.Position.Z - last.pos.Z).Magnitude
+						local speed = flat / math.max(now - last.t, 0.01)
+						if speed > cfg.CheatDetector.maxSpeed and now - (S.flagged[p] or -10) > 10 then
+							S.flagged[p] = now
+							notify(("%s moving %.0f studs/s"):format(p.Name, speed))
+						end
+					end
+					S.lastPos[p] = { pos = r.Position, t = now }
+				end
+			end
+		end },
+	{ id = "DeviceSpoofer", cat = "Utility",
+		toggle = function(s) if s then fire("device", "Mobile") end end,
+		tick = function(dt)
+			if every("DeviceSpoofer", 5, dt) then fire("device", "Mobile") end
+		end },
+	{ id = "FakeLag", cat = "Utility",
+		settings = { { key = "lag", name = "Freeze ms per sec", min = 50, max = 900, step = 10, default = 250 } },
+		toggle = function(s)
+			local _, _, rt = parts()
+			if rt and not s then rt.Anchored = false end
+		end,
+		tick = function(dt, c, hum, rt)
+			rt.Anchored = (os.clock() % 1) < cfg.FakeLag.lag / 1000
+		end },
+	{ id = "InfiniteKrystal", cat = "Utility",
+		settings = { { key = "amount", name = "Amount", min = 1, max = 9999, step = 1, default = 999 } },
+		tick = function(dt)
+			if every("InfiniteKrystal", 1, dt) then fire("resource", "krystal", cfg.InfiniteKrystal.amount) end
+		end },
+	{ id = "KitExtender", cat = "Utility",
+		settings = { { key = "mult", name = "Duration multiplier", min = 1, max = 5, step = 0.1, default = 2 } },
+		tick = function(dt)
+			if every("KitExtender", 1, dt) then fire("kitextend", cfg.KitExtender.mult) end
+		end },
+	{ id = "MatchHistoryViewer", cat = "Utility",
+		action = function() notify("Match history: nothing recorded in the test place") end },
+	{ id = "NickHider", cat = "Utility", reapply = true,
+		toggle = function(s)
+			local _, hum = parts()
+			if hum then hum.DisplayName = s and "Hidden" or player.DisplayName end
+		end },
+	{ id = "PickUpRange", cat = "Utility",
+		settings = { { key = "range", name = "Range", min = 5, max = 60, step = 1, default = 25 } },
+		tick = function(dt)
+			if not every("PickUpRange", 0.25, dt) then return end
+			local it, d = nearestTagged("TestItem", cfg.PickUpRange.range)
+			if it then fire("pickup", it, d) end
+		end },
+	{ id = "TestSlow", cat = "Utility", action = function() fire("testSlow") end },
+
+	---------------- World
+	{ id = "Anti-AFK", cat = "World",
+		toggle = function(s)
+			if S.afkConn then S.afkConn:Disconnect() S.afkConn = nil end
+			if s then
+				S.afkConn = player.Idled:Connect(function()
+					local ok, vu = pcall(function() return game:GetService("VirtualUser") end)
+					if ok and vu then
+						vu:CaptureController()
+						vu:ClickButton2(Vector2.zero)
+					end
+					fire("antiafk")
+				end)
+			end
+		end },
+	{ id = "AutoTool", cat = "World",
+		tick = function(dt)
+			if not every("AutoTool", 0.3, dt) then return end
+			local t = mouse.Target
+			if t and (CollectionService:HasTag(t, "TestBlock") or CollectionService:HasTag(t, "TestBed")) then
+				fire("autotool", "pickaxe")
+			end
+		end },
+	{ id = "BedAssist", cat = "World",
+		settings = { { key = "range", name = "Range", min = 5, max = 60, step = 1, default = 20 } },
+		tick = function(dt)
+			if not every("BedAssist", 0.3, dt) then return end
+			local bed, d = nearestTagged("TestBed", cfg.BedAssist.range)
+			if bed then fire("break", bed, d) end
+		end },
+	{ id = "BedProtector", cat = "World",
+		tick = function(dt)
+			if not every("BedProtector", 0.5, dt) then return end
+			local bed = nearestTagged("TestBed", 30)
+			if bed then
+				for _, off in ringOffsets do fire("place", bed.Position + off) end
+			end
+		end },
+	{ id = "Block-In", cat = "World",
+		tick = function(dt, c, hum, rt)
+			if not every("Block-In", 0.5, dt) then return end
+			for _, off in ringOffsets do fire("place", rt.Position + off * 0.75) end
+		end },
+	{ id = "ChestSteal", cat = "World",
+		tick = function(dt)
+			if not every("ChestSteal", 0.3, dt) then return end
+			local chest, d = nearestTagged("TestChest", 15)
+			if chest then fire("chest", chest, d, "steal") end
+		end },
+	{ id = "Freecam", cat = "World",
+		settings = { { key = "speed", name = "Speed", min = 5, max = 150, step = 1, default = 40 } },
+		toggle = function(s)
+			local cam = workspace.CurrentCamera
+			local _, _, rt = parts()
+			if s then
+				local x, y = cam.CFrame:ToOrientation()
+				S.pitch, S.yaw = x, y
+				cam.CameraType = Enum.CameraType.Scriptable
+				if rt then rt.Anchored = true end
+			else
+				cam.CameraType = Enum.CameraType.Custom
+				UIS.MouseBehavior = Enum.MouseBehavior.Default
+				if rt then rt.Anchored = false end
+			end
+		end },
+	espCheat("KitSpy", "World", otherCharacters, { color = Color3.fromRGB(200, 160, 255), highlight = false, text = kitOf }),
+	{ id = "PhaseMine", cat = "World",
+		settings = { { key = "range", name = "Range", min = 5, max = 60, step = 1, default = 20 } },
+		tick = function(dt, c, hum, rt)
+			if not every("PhaseMine", 0.15, dt) then return end
+			local blocks = CollectionService:GetTagged("TestBlock")
+			if #blocks == 0 then return end
+			local cam = workspace.CurrentCamera.CFrame
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Include
+			params.FilterDescendantsInstances = blocks -- only blocks count, so walls in between are ignored
+			local hit = workspace:Raycast(cam.Position, cam.LookVector * cfg.PhaseMine.range, params)
+			if hit then fire("break", hit.Instance, (hit.Instance.Position - rt.Position).Magnitude) end
+		end },
+
+	---------------- Inventory
+	{ id = "ArmorSwitch", cat = "Inventory",
+		tick = function(dt)
+			if every("ArmorSwitch", 1, dt) and nearestTarget(20) then fire("armorswitch", "iron_armor") end
+		end },
+	{ id = "AutoChestSplit", cat = "Inventory",
+		tick = function(dt)
+			if not every("AutoChestSplit", 1, dt) then return end
+			local chest, d = nearestTagged("TestChest", 15)
+			if chest then fire("chest", chest, d, "split") end
+		end },
+	{ id = "AutoFish", cat = "Inventory",
+		tick = function(dt)
+			if every("AutoFish", 3, dt) then fire("fish", os.clock()) end -- perfectly even timing = bot-like
+		end },
+	{ id = "AutoHotbar", cat = "Inventory",
+		tick = function(dt)
+			if every("AutoHotbar", 2, dt) then fire("hotbar", os.clock()) end
+		end },
+	{ id = "AutoSteal", cat = "Inventory",
+		tick = function(dt)
+			if not every("AutoSteal", 1, dt) then return end
+			local t, d = nearestTarget(10)
+			if t then fire("steal", t, d) end
+		end },
+	{ id = "FastConsume", cat = "Inventory",
+		tick = function(dt, c, hum)
+			if hum.Health < hum.MaxHealth and every("FastConsume", 0.05, dt) then fire("consume", "apple") end
+		end },
+}
+
+for _, c in extras do
+	table.insert(cheats, c)
+	cfg[c.id] = {}
+	for _, s in c.settings or {} do cfg[c.id][s.key] = s.default end
+end
+
 ---------------------------------------------------------------- Windows
 local columns = {}
 local categories = {
@@ -691,6 +1326,20 @@ for i, c in sorted do
 	btn.TextXAlignment = Enum.TextXAlignment.Left
 	btn.Parent = holder
 	Instance.new("UIPadding", btn).PaddingLeft = UDim.new(0, 14)
+
+	if c.updated then
+		local tag = Instance.new("TextLabel")
+		tag.Size = UDim2.fromOffset(62, 16)
+		tag.Position = UDim2.new(1, -100, 0.5, -8)
+		tag.Font = FONT
+		tag.TextSize = 11
+		tag.Text = "UPDATED"
+		tag.TextColor3 = Color3.new(1, 1, 1)
+		tag.BorderSizePixel = 0
+		bind(tag, "BackgroundColor3", "accent")
+		tag.Parent = btn
+		Instance.new("UICorner", tag).CornerRadius = UDim.new(0, 4)
+	end
 
 	local dotsBtn = Instance.new("TextButton")
 	dotsBtn.Text = ""
@@ -1066,7 +1715,7 @@ end)
 UIS.JumpRequest:Connect(function()
 	local _, hum, rt = parts()
 	if not hum then return end
-	if on.InfJump then
+	if on.InfiniteJump then
 		hum:ChangeState(Enum.HumanoidStateType.Jumping)
 	end
 	if on.LongJump then
